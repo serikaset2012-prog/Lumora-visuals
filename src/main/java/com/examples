@@ -1,0 +1,225 @@
+package com.example;
+
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.font.TextRenderer;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.widget.ButtonWidget;
+import net.minecraft.client.option.CloudRenderMode;
+import net.minecraft.client.option.GameOptions;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.option.ParticlesMode;
+import net.minecraft.client.util.InputUtil;
+import net.minecraft.entity.EquipmentSlot;
+import net.minecraft.entity.effect.StatusEffectInstance;
+import net.minecraft.entity.effect.StatusEffects;
+import net.minecraft.item.ItemStack;
+import net.minecraft.text.Text;
+import net.minecraft.util.Identifier;
+import net.minecraft.util.math.MathHelper;
+import org.lwjgl.glfw.GLFW;
+
+/**
+ * Lumora: клиентский мод. Всё в одном файле.
+ * Меню: Right Shift. Клавиши функций: Настройки > Управление > Lumora.
+ * GPS: команда /gps X Z  и  /gps off
+ */
+public class ExampleModClient implements ClientModInitializer {
+
+    enum Feature {
+        OPTIMIZATION("Оптимизация"),
+        LIGHT("Фулбрайт"),
+        COSMETICS("Косметика"),
+        GPS("GPS"),
+        ARMOR("HUD брони");
+
+        final String label;
+        boolean on;
+        KeyBinding key;
+
+        Feature(String label) {
+            this.label = label;
+        }
+    }
+
+    static KeyBinding menuKey;
+
+    // GPS
+    static boolean gpsSet;
+    static int gpsX, gpsZ;
+
+    // сохранённые настройки для оптимизации
+    static ParticlesMode oldParticles;
+    static CloudRenderMode oldClouds;
+    static boolean oldShadows;
+    static double oldEntityDist;
+
+    @Override
+    public void onInitializeClient() {
+        // --- клавиши ---
+        KeyBinding.Category cat = KeyBinding.Category.create(Identifier.of("lumora", "main"));
+        menuKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.lumora.menu", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_SHIFT, cat));
+        for (Feature f : Feature.values()) {
+            f.key = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                    "key.lumora." + f.name().toLowerCase(), InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_UNKNOWN, cat));
+        }
+
+        // --- тик ---
+        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            while (menuKey.wasPressed()) {
+                mc.setScreen(new LumoraScreen());
+            }
+            for (Feature f : Feature.values()) {
+                while (f.key.wasPressed()) {
+                    toggle(mc, f);
+                }
+            }
+            if (Feature.LIGHT.on && mc.player != null) {
+                StatusEffectInstance cur = mc.player.getStatusEffect(StatusEffects.NIGHT_VISION);
+                if (cur == null || cur.getDuration() < 220) {
+                    mc.player.addStatusEffect(
+                            new StatusEffectInstance(StatusEffects.NIGHT_VISION, 400, 0, false, false));
+                }
+            }
+        });
+
+        // --- команда /gps ---
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+                dispatcher.register(ClientCommandManager.literal("gps")
+                        .then(ClientCommandManager.argument("x", IntegerArgumentType.integer())
+                                .then(ClientCommandManager.argument("z", IntegerArgumentType.integer())
+                                        .executes(ctx -> {
+                                            gpsX = IntegerArgumentType.getInteger(ctx, "x");
+                                            gpsZ = IntegerArgumentType.getInteger(ctx, "z");
+                                            gpsSet = true;
+                                            Feature.GPS.on = true;
+                                            ctx.getSource().sendFeedback(
+                                                    Text.literal("GPS: " + gpsX + " " + gpsZ));
+                                            return 1;
+                                        })))
+                        .then(ClientCommandManager.literal("off").executes(ctx -> {
+                            gpsSet = false;
+                            ctx.getSource().sendFeedback(Text.literal("GPS выключен"));
+                            return 1;
+                        }))));
+
+        // --- HUD ---
+        HudRenderCallback.EVENT.register((ctx, tick) -> renderHud(ctx));
+    }
+
+    // ---------------------------------------------------------------- логика
+
+    static void toggle(MinecraftClient mc, Feature f) {
+        f.on = !f.on;
+        if (f == Feature.OPTIMIZATION) {
+            setOptimization(mc, f.on);
+        }
+        if (f == Feature.LIGHT && !f.on && mc.player != null) {
+            mc.player.removeStatusEffect(StatusEffects.NIGHT_VISION);
+        }
+    }
+
+    static void setOptimization(MinecraftClient mc, boolean on) {
+        GameOptions o = mc.options;
+        if (on) {
+            oldParticles = o.getParticles().getValue();
+            oldClouds = o.getCloudRenderMode().getValue();
+            oldShadows = o.getEntityShadows().getValue();
+            oldEntityDist = o.getEntityDistanceScaling().getValue();
+            o.getParticles().setValue(ParticlesMode.MINIMAL);
+            o.getCloudRenderMode().setValue(CloudRenderMode.OFF);
+            o.getEntityShadows().setValue(false);
+            o.getEntityDistanceScaling().setValue(0.5);
+        } else if (oldParticles != null) {
+            o.getParticles().setValue(oldParticles);
+            o.getCloudRenderMode().setValue(oldClouds);
+            o.getEntityShadows().setValue(oldShadows);
+            o.getEntityDistanceScaling().setValue(oldEntityDist);
+        }
+    }
+
+    static void renderHud(DrawContext ctx) {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        if (mc.player == null || mc.options.hudHidden) {
+            return;
+        }
+        TextRenderer tr = mc.textRenderer;
+        int y = 4;
+
+        if (Feature.COSMETICS.on) {
+            ctx.drawText(tr, "Lumora | " + mc.getCurrentFps() + " FPS", 4, y, 0xFF9BE7FF, true);
+            y += 12;
+        }
+
+        if (Feature.GPS.on && gpsSet) {
+            double dx = gpsX + 0.5 - mc.player.getX();
+            double dz = gpsZ + 0.5 - mc.player.getZ();
+            int dist = (int) Math.sqrt(dx * dx + dz * dz);
+            float targetYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+            float rel = MathHelper.wrapDegrees(targetYaw - mc.player.getYaw());
+            int idx = Math.floorMod(Math.round(rel / 45f), 8);
+            String[] arrows = {"↑", "↗", "→", "↘", "↓", "↙", "←", "↖"};
+            ctx.drawText(tr, "GPS " + arrows[idx] + " " + dist + " м (" + gpsX + ", " + gpsZ + ")",
+                    4, y, 0xFFFFD36B, true);
+            y += 12;
+        }
+
+        if (Feature.ARMOR.on) {
+            EquipmentSlot[] slots = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
+            String[] names = {"Шлем", "Нагрудник", "Поножи", "Ботинки"};
+            for (int i = 0; i < slots.length; i++) {
+                ItemStack s = mc.player.getEquippedStack(slots[i]);
+                if (s.isEmpty() || !s.isDamageable()) {
+                    continue;
+                }
+                int max = s.getMaxDamage();
+                int pct = (max - s.getDamage()) * 100 / max;
+                int color = pct > 50 ? 0xFF55FF55 : (pct > 25 ? 0xFFFFFF55 : 0xFFFF5555);
+                ctx.drawText(tr, names[i] + ": " + pct + "%", 4, y, color, true);
+                y += 12;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- меню
+
+    static class LumoraScreen extends Screen {
+        LumoraScreen() {
+            super(Text.literal("Lumora"));
+        }
+
+        static Text label(Feature f) {
+            return Text.literal(f.label + ": " + (f.on ? "ВКЛ" : "ВЫКЛ"));
+        }
+
+        @Override
+        protected void init() {
+            int w = 200;
+            int x = this.width / 2 - w / 2;
+            int y = this.height / 2 - 60;
+            for (Feature f : Feature.values()) {
+                this.addDrawableChild(ButtonWidget.builder(label(f), b -> {
+                    toggle(this.client, f);
+                    b.setMessage(label(f));
+                }).dimensions(x, y, w, 20).build());
+                y += 24;
+            }
+        }
+
+        @Override
+        public void render(DrawContext ctx, int mouseX, int mouseY, float delta) {
+            super.render(ctx, mouseX, mouseY, delta);
+            ctx.drawCenteredTextWithShadow(this.textRenderer, "Lumora", this.width / 2, this.height / 2 - 85, 0xFFFFFFFF);
+            ctx.drawCenteredTextWithShadow(this.textRenderer, "Клавиши функций: Настройки > Управление > Lumora",
+                    this.width / 2, this.height / 2 + 75, 0xFFAAAAAA);
+        }
+    }
+}
